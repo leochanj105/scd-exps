@@ -26,6 +26,7 @@ def self_test(_args) -> None:
         assert call_count(t.reference) >= 2
     rng = random.Random(1012)
     checked = 0
+    ws_checked = 0
     for i, t in enumerate(TEMPLATES):
         task = make_functional_task(t, 123 + i, variable_style="opaque",
                                     distractor_vars=2, domain_min=0, domain_max=3, test_samples=0)
@@ -77,6 +78,32 @@ def self_test(_args) -> None:
                         row["answer"] + ",", row["answer"] + "\u00a0"]:
                 assert not accepts_emitted_cfg(row["grammars"]["base"], bad)
                 assert not check_completion(bad, ft, cat, ty)["G"]
+            # Bounded whitespace (grammar version 2): at most one space per
+            # position, none around the root. The checker stays whitespace-
+            # insensitive, so these strings still score G=C=F=True.
+            compact = row["answer"].replace(" ", "")
+            spaced = row["answer"].replace("(", "( ").replace(",", " ,").replace(")", " )")
+            for ok in (compact, spaced):
+                for name in ("base", "scd"):
+                    assert accepts_emitted_cfg(row["grammars"][name], ok)
+            for ws_bad in (row["answer"] + " ", " " + row["answer"], row["answer"] + "\n",
+                           row["answer"].replace(", ", ",  ", 1), row["answer"].replace(", ", ",\n", 1)):
+                for name in ("base", "scd"):
+                    assert not accepts_emitted_cfg(row["grammars"][name], ws_bad)
+                assert check_completion(ws_bad, ft, cat, ty)["CF"]
+                ws_checked += 1
+    # The prompt's worked example is well typed and computes its stated reference.
+    from .dataset import (EXAMPLE_ANSWER, EXAMPLE_FUNCTIONS, EXAMPLE_REFERENCE, EXAMPLE_VARIABLES,
+                          example_names)
+    from .environment import Signature, SymbolCatalog, TypingEnvironment
+    ex_cat = SymbolCatalog(tuple(v[0] for v in EXAMPLE_VARIABLES), {f[0]: f[4] for f in EXAMPLE_FUNCTIONS})
+    ex_ty = TypingEnvironment(("Red", "Blue"), {v[0]: v[1] for v in EXAMPLE_VARIABLES},
+                              {f[0]: Signature(f[1], f[2], f[3]) for f in EXAMPLE_FUNCTIONS})
+    ex = parse_expr(EXAMPLE_ANSWER, ex_cat.variables, ex_cat.functions)
+    assert infer_type(ex, ex_ty) is not None
+    assert erase(ex, ex_cat) == parse_expr(EXAMPLE_REFERENCE, ex_cat.variables, OPERATIONS)
+    for t in TEMPLATES:  # example names never collide with template variable names
+        assert not example_names() & {v.name for v in t.roles}
     # Exact function evaluation accepts alternative ASTs, not string matches.
     t = next(t for t in TEMPLATES if t.name == "range_two")
     task = make_functional_task(t, 1, variable_style="named", distractor_vars=0,
@@ -94,5 +121,6 @@ def self_test(_args) -> None:
                                semantic_seed=2, ntypes=2, ops=tuple(OPERATIONS),
                                symbol_style="named", return_style="random")
     print(f"PASS: {len(TEMPLATES)} templates; {len(TEMPLATES)*3} typed worlds; "
-          f"{checked} randomized grammar/type and lifting checks; invalid syntax; "
+          f"{checked} randomized grammar/type and lifting checks; {ws_checked} bounded-whitespace "
+          "rejections; invalid syntax; "
           "type-invalid functional-correct examples; alternative functional solutions; reproducibility.")

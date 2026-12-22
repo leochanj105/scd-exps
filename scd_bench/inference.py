@@ -9,7 +9,6 @@ imported only by this module, so the generator stays standard-library only.
 """
 from __future__ import annotations
 
-import csv
 import dataclasses
 import hashlib
 import importlib.metadata
@@ -29,9 +28,9 @@ from xgrammar.contrib.hf import LogitsProcessor
 
 from .checking import check_completion
 from .dataset import load_instance
+from .models import DOWNLOAD_PATTERNS, ModelSpec
 from .probes import make_probes
-
-MODES = ("none", "base", "scd")
+from .runstate import MODES  # noqa: F401  (re-exported)
 GRAMMAR_FOR_MODE = {"none": None, "base": "base", "scd": "scd"}
 DTYPES = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}
 
@@ -40,6 +39,7 @@ DTYPES = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.
 
 @dataclasses.dataclass
 class Engine:
+    alias: str
     model_id: str
     revision: str          # resolved commit hash
     device: str
@@ -55,11 +55,13 @@ class Engine:
         return xgr.GrammarCompiler(self.tokenizer_info, cache_enabled=False)
 
 
-def load_engine(model_id: str, revision: str | None, device: str, dtype: str) -> Engine:
+def load_engine(spec: ModelSpec, device: str, dtype: str) -> Engine:
     if device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("--device cuda requested but torch.cuda.is_available() is False")
-    path = Path(snapshot_download(model_id, revision=revision))
+    path = Path(snapshot_download(spec.repo_id, revision=spec.revision, allow_patterns=DOWNLOAD_PATTERNS))
     resolved = path.name  # snapshots/<commit hash>
+    if spec.revision is not None and len(spec.revision) == 40 and resolved != spec.revision:
+        raise RuntimeError(f"downloaded revision {resolved} differs from pinned {spec.revision}")
     tokenizer = transformers.AutoTokenizer.from_pretrained(path)
     model = transformers.AutoModelForCausalLM.from_pretrained(path, dtype=DTYPES[dtype]).to(device).eval()
     vocab_size = model.get_output_embeddings().weight.shape[0]
@@ -71,7 +73,7 @@ def load_engine(model_id: str, revision: str | None, device: str, dtype: str) ->
     info = xgr.TokenizerInfo.from_huggingface(tokenizer, vocab_size=vocab_size, stop_token_ids=eos_ids)
     if sorted(info.stop_token_ids) != eos_ids or info.vocab_size != vocab_size:
         raise RuntimeError("XGrammar tokenizer info does not match model EOS ids / vocabulary size")
-    return Engine(model_id, resolved, device, dtype, model, tokenizer, eos_ids, vocab_size, info)
+    return Engine(spec.alias, spec.repo_id, resolved, device, dtype, model, tokenizer, eos_ids, vocab_size, info)
 
 
 def render_prompt(engine: Engine, question: str) -> list[int]:
@@ -187,29 +189,40 @@ def generate_one(engine: Engine, prompt_ids: list[int], gen_cfg: transformers.Ge
     }
 
 
-# ---------- Run bookkeeping ----------
+# ---------- Run identity and environment ----------
 
-def environment_info(engine: Engine | None = None) -> dict:
+PACKAGES = ("torch", "transformers", "tokenizers", "xgrammar", "huggingface_hub", "numpy", "safetensors")
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def dependency_versions() -> dict:
     versions = {}
-    for pkg in ("torch", "transformers", "tokenizers", "xgrammar", "huggingface_hub", "numpy",
-                "safetensors"):
+    for pkg in PACKAGES:
         try:
             versions[pkg] = importlib.metadata.version(pkg)
         except importlib.metadata.PackageNotFoundError:
             versions[pkg] = None
+    return {"python": sys.version.split()[0], "versions": versions}
+
+
+def code_files() -> list[Path]:
+    """Source files whose changes invalidate a run: the package and the runner."""
+    return sorted((ROOT / "scd_bench").glob("*.py")) + [ROOT / "scd_infer.py"]
+
+
+def environment_info(engine: Engine | None = None) -> dict:
+    """Host details, stored as metadata (not compared on resume)."""
     try:
-        root = Path(__file__).resolve().parents[1]
-        commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True,
+        commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True,
                                 text=True).stdout.strip() or None
-        dirty = bool(subprocess.run(["git", "status", "--porcelain"], cwd=root, capture_output=True,
+        dirty = bool(subprocess.run(["git", "status", "--porcelain"], cwd=ROOT, capture_output=True,
                                     text=True).stdout.strip())
     except OSError:
         commit, dirty = None, None
     info = {
-        "python": sys.version.split()[0], "platform": platform.platform(),
-        "processor": platform.processor(), "cpu_count": os.cpu_count(),
-        "torch_threads": torch.get_num_threads(), "cuda_available": torch.cuda.is_available(),
-        "versions": versions, "git_commit": commit, "git_dirty": dirty,
+        "platform": platform.platform(), "processor": platform.processor(),
+        "cpu_count": os.cpu_count(), "torch_threads": torch.get_num_threads(),
+        "cuda_available": torch.cuda.is_available(), "git_commit": commit, "git_dirty": dirty,
     }
     if engine is not None and engine.device == "cuda":
         info["cuda_device"] = torch.cuda.get_device_name()
@@ -218,49 +231,3 @@ def environment_info(engine: Engine | None = None) -> dict:
 
 def file_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def summarize(results: list[dict]) -> list[dict]:
-    rows = []
-    for mode in MODES:
-        rs = [r for r in results if r["mode"] == mode]
-        if not rs:
-            continue
-        n = len(rs)
-        g = [r for r in rs if r["score"]["G"]]
-        n_c = sum(1 for r in g if r["score"]["C"])
-        n_f = sum(1 for r in g if r["score"]["F"])
-        n_cf = sum(1 for r in rs if r["score"]["CF"])
-        comp = [r["compile_seconds"] for r in rs if r.get("compile_seconds") is not None]
-        rows.append({
-            "mode": mode, "n": n, "errors": sum(1 for r in rs if r.get("error")),
-            "G_count": len(g), "G": round(len(g) / n, 4),
-            "C_given_G_count": n_c, "C_given_G": round(n_c / len(g), 4) if g else "",
-            "F_given_G_count": n_f, "F_given_G": round(n_f / len(g), 4) if g else "",
-            "CF_count": n_cf, "CF": round(n_cf / n, 4),
-            "stop_eos": sum(1 for r in rs if r.get("stop_reason") == "eos"),
-            "stop_max_new_tokens": sum(1 for r in rs if r.get("stop_reason") == "max_new_tokens"),
-            "prompt_tokens_mean": round(sum(r.get("prompt_tokens", 0) for r in rs) / n, 1),
-            "generated_tokens_mean": round(sum(r.get("generated_tokens", 0) for r in rs) / n, 1),
-            "generated_tokens_total": sum(r.get("generated_tokens", 0) for r in rs),
-            "compile_seconds_mean": round(sum(comp) / len(comp), 6) if comp else "",
-            "generation_seconds_mean": round(sum(r.get("generation_seconds", 0) for r in rs) / n, 3),
-            "generation_seconds_total": round(sum(r.get("generation_seconds", 0) for r in rs), 2),
-        })
-    return rows
-
-
-def write_summary(results: list[dict], path: Path) -> list[dict]:
-    rows = summarize(results)
-    if rows:
-        with path.open("w", newline="", encoding="utf-8") as fp:
-            w = csv.DictWriter(fp, fieldnames=list(rows[0]))
-            w.writeheader()
-            w.writerows(rows)
-    return rows
-
-
-def read_jsonl(path: Path) -> list[dict]:
-    if not path.exists():
-        return []
-    return [json.loads(line) for line in path.open(encoding="utf-8") if line.strip()]

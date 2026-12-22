@@ -3,7 +3,7 @@
 
 Usage: python scripts/validate_dataset.py data/generated/smoke [--expect N]
 
-Checks: every record loads; qa.jsonl mirrors instances.jsonl; each reference
+Checks: current grammar version; every record loads; qa.jsonl mirrors instances.jsonl; each reference
 answer scores G=C=F=CF=True with the recorded type; exported grammar files (if
 any) are byte-identical to the embedded grammars; config instance count matches.
 """
@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scd_bench.cfg import GRAMMAR_VERSION  # noqa: E402
 from scd_bench.checking import check_completion  # noqa: E402
 from scd_bench.dataset import load_instance  # noqa: E402
 
@@ -30,6 +31,10 @@ def main() -> int:
     qa = [json.loads(line) for line in (d / "qa.jsonl").open(encoding="utf-8")]
     config = json.loads((d / "config.json").read_text(encoding="utf-8"))
 
+    versions = sorted({r.get("grammar_version", 1) for r in rows})
+    if versions != [GRAMMAR_VERSION] or config.get("grammar_version") != GRAMMAR_VERSION:
+        failures.append(f"grammar version {versions} (config {config.get('grammar_version')}), "
+                        f"expected {GRAMMAR_VERSION}")
     ids = [r["id"] for r in rows]
     if len(set(ids)) != len(ids):
         failures.append("duplicate record ids")
@@ -71,7 +76,7 @@ def main() -> int:
         if extra:
             failures.append(f"unexpected grammar files: {sorted(extra)}")
 
-    print(f"records: {len(rows)} (loaded {loaded})")
+    print(f"records: {len(rows)} (loaded {loaded}); grammar version {versions}")
     print(f"reference answers G=C=F=CF=True: {passed}/{len(rows)}")
     if gdir.exists():
         print(f"records whose {len(expected_files) // max(len(rows), 1)} exported grammars match: "

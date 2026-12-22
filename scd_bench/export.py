@@ -5,7 +5,8 @@ import collections
 import json
 from pathlib import Path
 
-from .dataset import SCHEMA_VERSION, make_instance, validate_instance
+from .cfg import GRAMMAR_VERSION
+from .dataset import PROMPT_VERSION, SCHEMA_VERSION, make_instance, validate_instance
 from .seeding import seed_for
 from .tasks import eligible_templates, make_functional_task, sample_templates
 
@@ -81,7 +82,7 @@ def generate_dataset(args) -> None:
                         (out / "grammars" / f'{row["id"]}.{name}.ebnf').write_text(grammar, encoding="utf-8")
                 counts[t.name] += 1
     config = {k: v for k, v in vars(args).items() if k not in {"command", "handler"}}
-    config.update(schema_version=SCHEMA_VERSION, instances=args.cases * args.worlds,
+    config.update(schema_version=SCHEMA_VERSION, grammar_version=GRAMMAR_VERSION, prompt_version=PROMPT_VERSION, instances=args.cases * args.worlds,
                   eligible_templates=[t.name for t in choices],
                   instances_per_template=dict(sorted(counts.items())),
                   distinct_templates=len(counts))

@@ -18,7 +18,8 @@ COMMUTATIVE = ("add", "mul", "min", "max")
 
 @dataclasses.dataclass(frozen=True)
 class Probe:
-    kind: str            # reference | wrong_type | wrong_function | alternative_correct | invalid_syntax
+    kind: str            # reference | wrong_type | wrong_function | alternative_correct |
+                         # whitespace_ok | whitespace_reject | invalid_syntax
     text: str
     base_accepts: bool   # full-string acceptance expected from grammars.base
     scd_accepts: bool    # full-string acceptance expected from grammars.scd
@@ -95,6 +96,15 @@ def make_probes(row: dict) -> list[Probe]:
     assert alt_text != row["answer"]
     probes.append(Probe("alternative_correct", alt_text, True, True,
                         {"G": True, "C": True, "F": True, "CF": True}))
+
+    # Bounded whitespace (grammar version 2): at most one space per position,
+    # none around the root. The checker ignores whitespace, so all score CF.
+    ans = row["answer"]
+    good = {"G": True, "C": True, "F": True, "CF": True}
+    for ok in (ans.replace(" ", ""), ans.replace("(", "( ").replace(",", " ,").replace(")", " )")):
+        probes.append(Probe("whitespace_ok", ok, True, True, good))
+    for ws_bad in (ans + " ", " " + ans, ans + "\n", ans.replace(", ", ",  ", 1), ans.replace(", ", ",\n", 1)):
+        probes.append(Probe("whitespace_reject", ws_bad, False, False, good))
 
     # Invalid syntax: rejected by both grammars and by the parser.
     v0, v1 = catalog.variables[0], catalog.variables[-1]
