@@ -107,7 +107,7 @@ The first call prints:
 | File | Contents |
 |---|---|
 | `DIR/instances.jsonl` | One full record per line (see below). The source of truth for checking. |
-| `DIR/qa.jsonl` | Only `id`, `task_id`, `question` (the prompt) and `answer` (the reference), for feeding a model. |
+| `DIR/qa.jsonl` | Only `id`, `task_id`, `question` (the prompt) and `answer` (the reference), for feeding a model. Tracked in git under `data/generated/`; all other generated files are gitignored. |
 | `DIR/config.json` | All generation options, plus the eligible templates and the number of instances per template. |
 | `DIR/grammars/<id>.<name>.ebnf` | With `--emit-cfg-files` only: copies of the three embedded grammars per record. |
 
