@@ -128,8 +128,7 @@ Main fields of an `instances.jsonl` record:
 
 ## Experiment modes
 
-The planned experiments decode the same prompts under three modes (inference is
-not implemented yet):
+`scd_infer.py` decodes the same prompts under three modes (see [Inference](#inference)):
 
 | Mode | Decoding constraint | Guaranteed by construction | Measured |
 |---|---|---|---|
@@ -142,6 +141,106 @@ Comparing `F` across modes shows whether the type constraint helps or hurts
 functional correctness. The `functional` grammar ranges over the raw operation
 names (`add`, `sub`, ...) and is used only to validate the reference expression;
 it is not an experiment mode.
+
+## Inference
+
+`scd_infer.py` runs a Hugging Face Transformers model with XGrammar constrained
+decoding. Defaults: `HuggingFaceTB/SmolLM2-135M-Instruct`, CPU, float32.
+Every mode uses the same prompt (the record's `question` as the only user
+message, rendered with the model's chat template), batch size 1, greedy
+decoding and `max_new_tokens=256`. Constrained modes use XGrammar's Hugging Face
+logits processor, with a new processor (fresh matcher state) per generation. The
+processor's tokenizer info uses the model's logits width and EOS ids.
+
+### Installation
+
+```bash
+uv venv .venv --python 3.10
+uv pip install --python .venv/bin/python torch==2.14.1 --index-url https://download.pytorch.org/whl/cpu
+uv pip install --python .venv/bin/python -r requirements-infer.txt
+```
+
+For CUDA, install a CUDA build of torch instead of the CPU one and pass
+`--device cuda` (CUDA is untested so far). Model weights are downloaded on first
+use into the Hugging Face cache (`~/.cache/huggingface`, or `$HF_HOME`), outside
+the repository.
+
+### Commands
+
+Verify grammars against reference answers with real XGrammar and the model's
+tokenizer (no generation):
+
+```bash
+.venv/bin/python scd_infer.py verify --dataset data/generated/smoke/instances.jsonl
+```
+
+Run all records in all three modes (verification runs first; the run aborts if it fails):
+
+```bash
+.venv/bin/python scd_infer.py run \
+  --dataset data/generated/smoke/instances.jsonl \
+  --run-dir runs/smoke_smollm2-135m_cpu_fp32
+```
+
+Rebuild and print the summary from the saved results:
+
+```bash
+.venv/bin/python scd_infer.py summarize --run-dir runs/smoke_smollm2-135m_cpu_fp32
+```
+
+Useful options: `--model`, `--revision`, `--device cpu|cuda`,
+`--dtype float32|float16|bfloat16`, `--modes`, `--max-new-tokens`, `--limit N`,
+`--overwrite`. An interrupted run resumes: finished `(id, mode)` pairs are
+skipped, but only when the saved settings match.
+
+### What verification checks
+
+For every record, `verify` builds probe answers with known expected outcomes
+(`scd_bench/probes.py`) and checks each one three ways:
+
+| Probe | `base` accepts | `scd` accepts | Expected score |
+|---|---|---|---|
+| reference answer | yes | yes | `G`, `C`, `F` true |
+| wrong type (root alias with another signature) | yes | no | `C` false, `F` true |
+| wrong function (one operation changed, re-typed) | yes | yes | `C` true, `F` false |
+| alternative correct answer (commutative arguments swapped, re-typed) | yes | yes | `CF` true |
+| invalid syntax (7 strings: empty, trailing text, explanation, code fence, operator, unknown symbol, trailing comma) | no | no | `G` false |
+
+1. **Full string:** XGrammar accepts the whole string, then accepts EOS and terminates.
+2. **Token replay:** the string is tokenized with the model's tokenizer, and each
+   token is checked against XGrammar's token mask, as during decoding. After the
+   last token, every EOS id must be allowed, and accepting EOS must terminate
+   the matcher. The result must agree with the full-string check.
+3. **Checker:** `check_completion()` must give the expected scores.
+
+### Run outputs
+
+`runs/<name>/` (gitignored) contains:
+
+| File | Contents |
+|---|---|
+| `config.json` | Settings (dataset and its SHA-256, model and resolved commit, device, dtype, decoding, EOS ids, vocabulary sizes), environment (Python, package versions, CPU, git commit), command line |
+| `verify.json` | Verification report |
+| `results.jsonl` | One line per `(record, mode)`, appended as it finishes: generated token ids, `raw_output`, `completion`, `stop_reason`, token counts, compile and generation seconds, `score` (from `check_completion`), whether the completion is fully accepted by each grammar, `error` |
+| `summary.csv` | One row per mode (columns explained below) |
+
+`completion` is the decoded output without the terminating EOS token. Nothing
+is stripped or repaired, so an explanation after the expression makes `G` false.
+`stop_reason` (`eos`, `max_new_tokens` or `other`) is recorded separately from
+correctness.
+
+The `summary.csv` columns are:
+
+| Column | Meaning |
+|---|---|
+| `G` | Fraction of the `n` outputs that parse (`G_count / n`). |
+| `C_given_G` | Fraction of the parsing outputs that are well typed (`C_given_G_count / G_count`). |
+| `F_given_G` | Fraction of the parsing outputs that are functionally correct (`F_given_G_count / G_count`). |
+| `CF` | Overall success: well typed and functionally correct (`CF_count / n`). It does not require matching the reference string. |
+| `stop_eos`, `stop_max_new_tokens` | Number of outputs per stop reason. |
+| token columns | Prompt and generated token counts. |
+| timing columns | Grammar compile time (XGrammar cache disabled) and generation time. |
+| `errors` | Number of generation errors. Errors count as failures. |
 
 ## Code layout
 
@@ -158,3 +257,8 @@ it is not an experiment mode.
 | `dataset.py` | Prompts, records, loading, validation |
 | `export.py` | The `generate` pipeline |
 | `selftest.py`, `cli.py`, `seeding.py` | Self-test, CLI, seed derivation |
+| `probes.py` | Probe answers with known expected outcomes, for verification |
+| `inference.py` | Transformers + XGrammar loading, verification, generation, summaries (needs `requirements-infer.txt`) |
+
+`scd_infer.py` is the inference entry point; `scripts/validate_dataset.py`
+validates a generated dataset without a model.

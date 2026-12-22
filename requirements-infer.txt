@@ -1,0 +1,10 @@
+# Inference dependencies (the generator itself needs only the standard library).
+# Versions tested on CPU. Install torch first; for CPU-only wheels use:
+#   uv pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cpu
+torch==2.14.1
+transformers==5.20.2
+xgrammar==0.2.9
+huggingface-hub==2.8.0
+tokenizers==0.23.3
+safetensors==0.8.0
+numpy==2.2.6

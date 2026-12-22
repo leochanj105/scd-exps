@@ -5,3 +5,13 @@ runs/
 # Python
 __pycache__/
 *.pyc
+
+# Python environments
+.venv/
+venv/
+
+# Model weights and caches (default HF cache is ~/.cache/huggingface, outside the repo)
+models/
+.cache/
+*.safetensors
+*.bin
