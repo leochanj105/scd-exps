@@ -1,0 +1,7 @@
+# Generated benchmarks and experiment outputs (reproducible from seeds)
+data/generated/
+runs/
+
+# Python
+__pycache__/
+*.pyc
