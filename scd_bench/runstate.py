@@ -8,9 +8,16 @@ A run directory holds:
     results.jsonl   one line per finished (id, mode) generation, appended
     summary.csv     per-mode summary, rebuilt from results.jsonl
 
-The run *identity* (settings including model revision, code fingerprint, and
-dependency versions) is stored in config.json. Resuming into the directory is
-refused if any part of the identity differs.
+The run *identity* is stored in config.json and compared on every resume:
+    settings      dataset, versions, model and revision, device type, dtype, decoding
+    code          SHA-256 of the source files
+    dependencies  Python and package versions
+    performance   settings that change speed: hardware model, thread counts,
+                  numeric-precision switches, attention and mask backends
+Resuming is refused if any part differs. The full session environment (the
+performance profile plus host details such as the selected GPU index and free
+memory) is recorded for the original run in config.json and for every session
+in sessions.jsonl; host details are not compared.
 """
 from __future__ import annotations
 
@@ -112,13 +119,20 @@ def load_results(path: Path, *, repair: bool) -> tuple[list[dict], dict | None]:
     return rows, recovery
 
 
-def open_run(run_dir: Path, identity: dict, metadata: dict, argv: list[str]) -> tuple[list[dict], dict]:
+REQUIRED_IDENTITY = ("settings", "code", "dependencies", "performance")
+
+
+def open_run(run_dir: Path, identity: dict, environment: dict, argv: list[str]) -> tuple[list[dict], dict]:
     """Create or resume a run directory.
 
-    identity: compared on resume (settings, model revision, code, dependencies).
-    metadata: stored once at creation (e.g. environment), not compared.
+    identity: compared on resume; must contain REQUIRED_IDENTITY sections.
+    environment: this session's environment, recorded but not compared. The
+    first session's environment is also stored in config.json.
     Returns the existing result rows and the session record appended.
     """
+    missing = [k for k in REQUIRED_IDENTITY if k not in identity]
+    if missing:
+        raise ValueError(f"run identity lacks {missing}")
     run_dir.mkdir(parents=True, exist_ok=True)
     config_path, results_path = run_dir / CONFIG, run_dir / RESULTS
     if config_path.exists():
@@ -130,13 +144,13 @@ def open_run(run_dir: Path, identity: dict, metadata: dict, argv: list[str]) -> 
     else:
         if results_path.exists() or (run_dir / SESSIONS).exists():
             raise RunStateError(f"{run_dir} has results but no {CONFIG}; not resuming")
-        _write_json_atomic(config_path, {"identity": identity, "metadata": metadata,
+        _write_json_atomic(config_path, {"identity": identity, "environment": environment,
                                          "created": now_iso(), "argv": argv})
         resumed = False
     # Validate before touching anything; repair only after the identity matched.
     rows, recovery = load_results(results_path, repair=True)
     session = {"started": now_iso(), "resumed": resumed, "records_before": len(rows),
-               "recovered_incomplete_record": recovery, "argv": argv}
+               "recovered_incomplete_record": recovery, "argv": argv, "environment": environment}
     with (run_dir / SESSIONS).open("a", encoding="utf-8") as fp:
         fp.write(json.dumps(session) + "\n")
     return rows, session

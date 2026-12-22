@@ -43,3 +43,18 @@ def resolve_model(name: str, revision: str | None = None) -> ModelSpec:
             return spec
     alias = name.rsplit("/", 1)[-1].lower()
     return ModelSpec(alias, name, revision)
+
+
+def download(spec: ModelSpec):
+    """Fetch a checkpoint into the Hugging Face cache without loading it; return its path.
+
+    Needs only huggingface_hub. Respects HF_HOME / HF_HUB_OFFLINE / HF_HUB_DISABLE_XET.
+    """
+    from pathlib import Path
+
+    from huggingface_hub import snapshot_download
+
+    path = Path(snapshot_download(spec.repo_id, revision=spec.revision, allow_patterns=DOWNLOAD_PATTERNS))
+    if spec.revision is not None and len(spec.revision) == 40 and path.name != spec.revision:
+        raise RuntimeError(f"downloaded revision {path.name} differs from pinned {spec.revision}")
+    return path

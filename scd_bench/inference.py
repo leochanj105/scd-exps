@@ -23,12 +23,12 @@ from pathlib import Path
 import torch
 import transformers
 import xgrammar as xgr
-from huggingface_hub import snapshot_download
 from xgrammar.contrib.hf import LogitsProcessor
 
 from .checking import check_completion
 from .dataset import load_instance
-from .models import DOWNLOAD_PATTERNS, ModelSpec
+from .models import ModelSpec
+from .models import download as download_model
 from .probes import make_probes
 from .runstate import MODES  # noqa: F401  (re-exported)
 GRAMMAR_FOR_MODE = {"none": None, "base": "base", "scd": "scd"}
@@ -37,12 +37,73 @@ DTYPES = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.
 
 # ---------- Model, tokenizer, grammar engine ----------
 
+class DeviceError(RuntimeError):
+    """The requested device or dtype cannot be used. Never followed by a CPU fallback."""
+
+
+def device_string(device: str, gpu: int) -> str:
+    """'cpu' or 'cuda:<gpu>'. The GPU index is relative to CUDA_VISIBLE_DEVICES."""
+    if device == "cpu":
+        return "cpu"
+    if device == "cuda":
+        if gpu < 0:
+            raise DeviceError(f"--gpu must be >= 0, got {gpu}")
+        return f"cuda:{gpu}"
+    raise DeviceError(f"unknown device {device!r}")
+
+
+def check_device(device: str, dtype: str) -> dict:
+    """Validate the device and dtype before any weights are downloaded or loaded.
+
+    Checks CUDA availability and the GPU index, native bfloat16 support, a
+    small matmul in the requested dtype, and one XGrammar token-mask
+    application on the device (Triton kernel on CUDA). Raises DeviceError.
+    """
+    if dtype not in DTYPES:
+        raise DeviceError(f"unsupported dtype {dtype!r}; choose one of {sorted(DTYPES)}")
+    info: dict = {"device": device, "dtype": dtype}
+    if device.startswith("cuda"):
+        if not torch.cuda.is_available():
+            raise DeviceError(
+                f"CUDA requested but torch.cuda.is_available() is False (torch {torch.__version__}, "
+                f"built for CUDA {torch.version.cuda}). Install a CUDA build of torch and check the "
+                "NVIDIA driver; not falling back to CPU.")
+        index = int(device.split(":", 1)[1]) if ":" in device else 0
+        count = torch.cuda.device_count()
+        if index >= count:
+            raise DeviceError(f"GPU index {index} requested but only {count} visible "
+                              f"(CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES')!r})")
+        if dtype == "bfloat16" and not torch.cuda.is_bf16_supported(including_emulation=False):
+            raise DeviceError(f"{torch.cuda.get_device_name(index)} has no native bfloat16 support; "
+                              "use --dtype float16 or float32")
+        info.update(gpu_name=torch.cuda.get_device_name(index))
+    try:
+        a = torch.ones(16, 16, dtype=DTYPES[dtype], device=device)
+        ok = float((a @ a).sum()) == 16 * 16 * 16
+        # Logits reach the grammar processor as float32 (transformers upcasts them).
+        logits = torch.zeros(1, 64, dtype=torch.float32, device=device)
+        bitmask = xgr.allocate_token_bitmask(1, 64)
+        bitmask[0, 0] = 1           # allow token 0 only (bit set = allowed)
+        bitmask[0, 1] = 0
+        xgr.apply_token_bitmask_inplace(logits, bitmask.to(device))
+        masked = logits[0].tolist()
+        ok = ok and masked[0] == 0.0 and all(x == float("-inf") for x in masked[1:])
+        if device.startswith("cuda"):
+            torch.cuda.synchronize(device)
+    except Exception as e:  # noqa: BLE001
+        raise DeviceError(f"{dtype} computation or XGrammar masking failed on {device}: "
+                          f"{type(e).__name__}: {e}") from e
+    if not ok:
+        raise DeviceError(f"{dtype} computation or XGrammar masking gave wrong results on {device}")
+    return info
+
+
 @dataclasses.dataclass
 class Engine:
     alias: str
     model_id: str
     revision: str          # resolved commit hash
-    device: str
+    device: str            # "cpu" or "cuda:<index>"
     dtype: str
     model: transformers.PreTrainedModel
     tokenizer: transformers.PreTrainedTokenizerBase
@@ -50,20 +111,29 @@ class Engine:
     vocab_size: int        # width of the model's logits
     tokenizer_info: xgr.TokenizerInfo
 
+    @property
+    def device_type(self) -> str:
+        return self.device.split(":", 1)[0]
+
+    def synchronize(self) -> None:
+        if self.device_type == "cuda":
+            torch.cuda.synchronize(self.device)
+
     def compiler(self) -> xgr.GrammarCompiler:
         # Cache disabled so that every recorded compile time is a real compile.
         return xgr.GrammarCompiler(self.tokenizer_info, cache_enabled=False)
 
 
 def load_engine(spec: ModelSpec, device: str, dtype: str) -> Engine:
-    if device == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("--device cuda requested but torch.cuda.is_available() is False")
-    path = Path(snapshot_download(spec.repo_id, revision=spec.revision, allow_patterns=DOWNLOAD_PATTERNS))
+    """device: "cpu" or "cuda:<index>" (see device_string). Validates before downloading."""
+    check_device(device, dtype)
+    path = download_model(spec)
     resolved = path.name  # snapshots/<commit hash>
-    if spec.revision is not None and len(spec.revision) == 40 and resolved != spec.revision:
-        raise RuntimeError(f"downloaded revision {resolved} differs from pinned {spec.revision}")
     tokenizer = transformers.AutoTokenizer.from_pretrained(path)
     model = transformers.AutoModelForCausalLM.from_pretrained(path, dtype=DTYPES[dtype]).to(device).eval()
+    placement = {(str(p.device), p.dtype) for p in model.parameters()}
+    if placement != {(str(torch.device(device)), DTYPES[dtype])}:
+        raise DeviceError(f"model weights are on {sorted(map(str, placement))}, expected {device} {dtype}")
     vocab_size = model.get_output_embeddings().weight.shape[0]
     if vocab_size != model.config.vocab_size or len(tokenizer) > vocab_size:
         raise RuntimeError(f"vocabulary mismatch: logits {vocab_size}, config {model.config.vocab_size}, "
@@ -166,10 +236,14 @@ def generate_one(engine: Engine, prompt_ids: list[int], gen_cfg: transformers.Ge
     processors = transformers.LogitsProcessorList()
     if compiled is not None:
         processors.append(LogitsProcessor(compiled))  # fresh matcher state per generation
+    # Generation time only (grammar compilation is timed separately by the caller).
+    # On CUDA, synchronize so queued kernels are not counted before or missed after.
+    engine.synchronize()
     t0 = time.perf_counter()
     with torch.no_grad():
         out = engine.model.generate(input_ids=input_ids, attention_mask=torch.ones_like(input_ids),
                                     generation_config=gen_cfg, logits_processor=processors)
+    engine.synchronize()
     seconds = time.perf_counter() - t0
     generated = out[0, len(prompt_ids):].tolist()
     if generated and generated[-1] in engine.eos_ids:
@@ -210,8 +284,48 @@ def code_files() -> list[Path]:
     return sorted((ROOT / "scd_bench").glob("*.py")) + [ROOT / "scd_infer.py"]
 
 
-def environment_info(engine: Engine | None = None) -> dict:
-    """Host details, stored as metadata (not compared on resume)."""
+def _cpu_model() -> str:
+    try:
+        for line in Path("/proc/cpuinfo").read_text().splitlines():
+            if line.startswith("model name"):
+                return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return platform.processor() or platform.machine()
+
+
+def performance_profile(engine: Engine) -> dict:
+    """Settings that change speed; compared on resume (part of the run identity)."""
+    profile = {
+        "device_type": engine.device_type, "cpu_model": _cpu_model(),
+        "torch_threads": torch.get_num_threads(), "torch_interop_threads": torch.get_num_interop_threads(),
+        "omp_num_threads": os.environ.get("OMP_NUM_THREADS"), "mkl_num_threads": os.environ.get("MKL_NUM_THREADS"),
+        "float32_matmul_precision": torch.get_float32_matmul_precision(),
+        "attn_implementation": getattr(engine.model.config, "_attn_implementation", None),
+        "xgrammar_mask_backend": "triton" if engine.device_type == "cuda" else "cpu",
+    }
+    if engine.device_type == "cuda":
+        props = torch.cuda.get_device_properties(engine.device)
+        profile.update(
+            gpu_name=props.name, compute_capability=f"{props.major}.{props.minor}",
+            gpu_memory_total_gb=round(props.total_memory / 2**30, 1),
+            cuda_runtime=torch.version.cuda, cudnn=torch.backends.cudnn.version(),
+            allow_tf32_matmul=torch.backends.cuda.matmul.allow_tf32,
+            allow_tf32_cudnn=torch.backends.cudnn.allow_tf32)
+    return profile
+
+
+def _nvidia_driver() -> str | None:
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+                             capture_output=True, text=True, timeout=10)
+        return out.stdout.strip().splitlines()[0] if out.returncode == 0 and out.stdout.strip() else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def session_environment(engine: Engine) -> dict:
+    """Recorded for every session (not compared): profile plus host details."""
     try:
         commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True,
                                 text=True).stdout.strip() or None
@@ -219,14 +333,16 @@ def environment_info(engine: Engine | None = None) -> dict:
                                     text=True).stdout.strip())
     except OSError:
         commit, dirty = None, None
-    info = {
-        "platform": platform.platform(), "processor": platform.processor(),
-        "cpu_count": os.cpu_count(), "torch_threads": torch.get_num_threads(),
-        "cuda_available": torch.cuda.is_available(), "git_commit": commit, "git_dirty": dirty,
+    env = {
+        "hostname": platform.node(), "platform": platform.platform(), "cpu_count": os.cpu_count(),
+        "device": engine.device, "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "git_commit": commit, "git_dirty": dirty, "performance": performance_profile(engine),
     }
-    if engine is not None and engine.device == "cuda":
-        info["cuda_device"] = torch.cuda.get_device_name()
-    return info
+    if engine.device_type == "cuda":
+        free, total = torch.cuda.mem_get_info(engine.device)
+        env.update(gpu_index=int(engine.device.split(":")[1]), gpu_memory_free_gb=round(free / 2**30, 1),
+                   nvidia_driver=_nvidia_driver())
+    return env
 
 
 def file_sha256(path: Path) -> str:

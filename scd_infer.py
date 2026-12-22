@@ -3,6 +3,10 @@
 
 List registered models (aliases with pinned revisions):
     python3 scd_infer.py models
+Download pinned checkpoints into the Hugging Face cache (no model loading):
+    python3 scd_infer.py download --model all
+Check a device and dtype without loading a model (no downloads):
+    python3 scd_infer.py check-device --device cuda --gpu 0 --dtype bfloat16
 Verify grammars against reference answers with real XGrammar (no generation):
     python3 scd_infer.py verify --dataset data/generated/smoke/instances.jsonl --model smollm2-135m
 Run all records x modes (none, base, scd); verification runs first:
@@ -31,7 +35,10 @@ def add_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--model", default=DEFAULT_MODEL,
                    help=f"registry alias ({', '.join(MODELS)}) or a Hugging Face model id")
     p.add_argument("--revision", default=None, help="commit to pin a model id not in the registry")
-    p.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
+    p.add_argument("--device", choices=["cpu", "cuda"], default="cpu",
+                   help="cuda never falls back to cpu: it fails before loading weights if unusable")
+    p.add_argument("--gpu", type=int, default=0,
+                   help="CUDA device index, relative to CUDA_VISIBLE_DEVICES (default 0)")
     p.add_argument("--dtype", choices=["float32", "float16", "bfloat16"], default="float32")
 
 
@@ -69,9 +76,37 @@ def cmd_models(_args) -> int:
     return 0
 
 
+def cmd_download(args) -> int:
+    """Fetch pinned checkpoints into the Hugging Face cache (needs only huggingface_hub)."""
+    from scd_bench.models import download
+    names = list(MODELS) if args.model == ["all"] else args.model
+    for name in names:
+        spec = resolve_model(name)
+        print(f"{spec.alias}: downloading {spec.repo_id} @ {spec.revision} ...", flush=True)
+        print(f"{spec.alias}: cached at {download(spec)}", flush=True)
+    return 0
+
+
+def cmd_check_device(args) -> int:
+    """Model-free preflight: validate device and dtype; downloads nothing."""
+    from scd_bench import inference as inf
+    try:
+        info = inf.check_device(inf.device_string(args.device, args.gpu), args.dtype)
+    except inf.DeviceError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 3
+    print("device check passed:", json.dumps(info))
+    return 0
+
+
 def cmd_verify(args) -> int:
     from scd_bench import inference as inf
-    engine = inf.load_engine(resolve_model(args.model, args.revision), args.device, args.dtype)
+    try:
+        engine = inf.load_engine(resolve_model(args.model, args.revision),
+                                 inf.device_string(args.device, args.gpu), args.dtype)
+    except inf.DeviceError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 3
     report = inf.verify_dataset(engine, load_rows(args.dataset))
     print_verify(report)
     return 0 if report["passed"] else 1
@@ -102,14 +137,18 @@ def cmd_run(args) -> int:
     if args.overwrite and run_dir.exists():
         shutil.rmtree(run_dir)
 
-    engine = inf.load_engine(spec, args.device, args.dtype)
+    try:
+        engine = inf.load_engine(spec, inf.device_string(args.device, args.gpu), args.dtype)
+    except inf.DeviceError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 3
     gen_cfg = inf.generation_config(engine, args.max_new_tokens)
     identity = {
         "settings": {
             "dataset": str(args.dataset), "dataset_sha256": inf.file_sha256(args.dataset),
             "grammar_version": GRAMMAR_VERSION, "prompt_version": prompt_version(rows), "records": len(rows), "modes": list(args.modes),
             "model_alias": engine.alias, "model": engine.model_id, "model_revision": engine.revision,
-            "device": engine.device, "dtype": engine.dtype,
+            "device": engine.device_type, "dtype": engine.dtype,
             "batch_size": 1, "decoding": "greedy", "max_new_tokens": args.max_new_tokens,
             "prompt": "record question as the only user message, model chat template, add_generation_prompt",
             "eos_token_ids": engine.eos_ids, "logits_vocab_size": engine.vocab_size,
@@ -117,10 +156,10 @@ def cmd_run(args) -> int:
         },
         "code": runstate.code_fingerprint(inf.code_files(), inf.ROOT),
         "dependencies": inf.dependency_versions(),
+        "performance": inf.performance_profile(engine),
     }
     try:
-        previous, session = runstate.open_run(run_dir, identity, {"environment": inf.environment_info(engine)},
-                                              sys.argv)
+        previous, session = runstate.open_run(run_dir, identity, inf.session_environment(engine), sys.argv)
     except runstate.RunStateError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
@@ -211,6 +250,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("models", help="list registered models").set_defaults(handler=cmd_models)
+    dl = sub.add_parser("download", help="fetch pinned checkpoints into the Hugging Face cache")
+    dl.add_argument("--model", nargs="+", default=["all"],
+                    help=f"aliases or ids (default: all registered: {', '.join(MODELS)})")
+    dl.set_defaults(handler=cmd_download)
+    d = sub.add_parser("check-device", help="validate device and dtype without loading a model")
+    d.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
+    d.add_argument("--gpu", type=int, default=0)
+    d.add_argument("--dtype", choices=["float32", "float16", "bfloat16"], default="float32")
+    d.set_defaults(handler=cmd_check_device)
     v = sub.add_parser("verify", help="check reference answers and probes with real XGrammar")
     add_model_args(v)
     v.set_defaults(handler=cmd_verify)

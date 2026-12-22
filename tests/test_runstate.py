@@ -18,7 +18,12 @@ IDENTITY = {
     "settings": {"model": "m", "model_revision": "abc123", "max_new_tokens": 256, "modes": ["none", "scd"]},
     "code": {"sha256": "c0de", "files": {"scd_infer.py": "c0de"}},
     "dependencies": {"python": "3.10.12", "versions": {"torch": "2.14.1", "xgrammar": "0.2.9"}},
+    "performance": {"device_type": "cuda", "gpu_name": "GPU-X", "compute_capability": "8.6",
+                    "torch_threads": 8, "torch_interop_threads": 8, "cpu_model": "CPU-Y",
+                    "allow_tf32_matmul": False, "attn_implementation": "sdpa"},
 }
+ENVIRONMENT = {"hostname": "host-a", "cuda_visible_devices": "0", "gpu_index": 0,
+               "gpu_memory_free_gb": 20.5, "performance": IDENTITY["performance"]}
 
 
 def record(i: int, mode: str = "none") -> dict:
@@ -37,8 +42,8 @@ class RunStateTest(unittest.TestCase):
     def results(self) -> Path:
         return self.dir / rs.RESULTS
 
-    def start(self, identity=IDENTITY, argv=("run",)):
-        return rs.open_run(self.dir, copy.deepcopy(identity), {"env": "x"}, list(argv))
+    def start(self, identity=IDENTITY, argv=("run",), environment=ENVIRONMENT):
+        return rs.open_run(self.dir, copy.deepcopy(identity), copy.deepcopy(environment), list(argv))
 
     def write_records(self, *records, tail: bytes = b""):
         with self.results().open("ab") as fp:
@@ -98,6 +103,51 @@ class RunStateTest(unittest.TestCase):
 
     def test_reject_added_setting(self):
         self.assert_rejected(lambda i: i["settings"].update(dtype="bfloat16"), "settings.dtype")
+
+    def test_reject_thread_count_change(self):
+        self.assert_rejected(lambda i: i["performance"].update(torch_threads=4), "performance.torch_threads")
+
+    def test_reject_gpu_model_change(self):
+        self.assert_rejected(lambda i: i["performance"].update(gpu_name="GPU-Z"), "performance.gpu_name")
+
+    def test_reject_cpu_model_and_precision_change(self):
+        def mutate(i):
+            i["performance"].update(cpu_model="CPU-W", allow_tf32_matmul=True)
+        self.start()
+        with self.assertRaises(rs.ResumeMismatch) as ctx:
+            changed = copy.deepcopy(IDENTITY)
+            mutate(changed)
+            self.start(changed)
+        self.assertEqual(sorted(ctx.exception.differences),
+                         ["performance.allow_tf32_matmul", "performance.cpu_model"])
+
+    def test_missing_performance_section_is_an_error(self):
+        incomplete = {k: v for k, v in IDENTITY.items() if k != "performance"}
+        with self.assertRaises(ValueError):
+            self.start(incomplete)
+        self.assertFalse(self.dir.exists() and (self.dir / rs.CONFIG).exists())
+
+    # --- session environment ---
+
+    def test_every_session_records_environment(self):
+        self.start(environment=ENVIRONMENT)
+        other_host = dict(ENVIRONMENT, hostname="host-b", cuda_visible_devices="3", gpu_index=0,
+                          gpu_memory_free_gb=11.0)
+        self.write_records(record(0))
+        rows, session = self.start(environment=other_host)   # host details differ: allowed
+        self.assertEqual(len(rows), 1)
+        envs = [s["environment"] for s in self.sessions()]
+        self.assertEqual(envs, [ENVIRONMENT, other_host])
+        config = json.loads((self.dir / rs.CONFIG).read_text())
+        self.assertEqual(config["environment"], ENVIRONMENT)  # original kept
+
+    def test_rejected_resume_records_no_session(self):
+        self.start()
+        changed = copy.deepcopy(IDENTITY)
+        changed["performance"]["torch_interop_threads"] = 1
+        with self.assertRaises(rs.ResumeMismatch):
+            self.start(changed)
+        self.assertEqual(len(self.sessions()), 1)
 
     # --- incomplete trailing record ---
 

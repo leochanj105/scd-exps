@@ -1,8 +1,6 @@
 # Generated benchmarks and experiment outputs (reproducible from seeds).
-# Exception: each benchmark's prompts (qa.jsonl: id, task_id, question, answer) are tracked.
-data/generated/**
-!data/generated/*/
-!data/generated/*/qa.jsonl
+# Tracked prompt samples live in examples/ instead.
+data/generated/
 runs/
 
 # Python
